@@ -617,6 +617,11 @@ async function startRecording() {
     recordingStart = Date.now();
     recordBtn.textContent = "Stop";
     recordBtn.classList.add("recording");
+    // The button is hidden while a finished meeting's results are showing,
+    // but the "Start Recording" notification clicks it programmatically,
+    // which works on a hidden button. Without this the recording runs with
+    // no way to stop it.
+    recordBtn.hidden = false;
     uploadLabel.hidden = true;
     recordingDotEl.hidden = false;
     timerEl.hidden = false;
