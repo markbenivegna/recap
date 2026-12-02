@@ -45,6 +45,20 @@ def api_recording_chunk():
     return jsonify({"ok": True})
 
 
+@bp.route("/api/recording/failed", methods=["POST"])
+def api_recording_failed():
+    """Remember why a transcription failed, so the list can show a failed
+    recording differently from one that was cut off. The audio stays on disk
+    either way until a transcript exists."""
+    data = request.get_json(silent=True) or {}
+    session_dir = _session_dir(str(data.get("session", "")))
+    if not session_dir or not os.path.isdir(session_dir):
+        return jsonify({"ok": False})
+    with open(os.path.join(session_dir, "failed.json"), "w") as f:
+        json.dump({"reason": str(data.get("reason", ""))[:300]}, f)
+    return jsonify({"ok": True})
+
+
 @bp.route("/api/recording/unfinished", methods=["GET"])
 def api_recording_unfinished():
     found = []
@@ -62,9 +76,16 @@ def api_recording_unfinished():
             # The last chunk's write time marks when the recording stopped
             # arriving, so it doubles as the recorded length.
             seconds = max(0, int(os.path.getmtime(main) - started_ms / 1000))
+            failure = None
+            try:
+                with open(os.path.join(session_dir, "failed.json")) as f:
+                    failure = json.load(f).get("reason") or "Transcription failed"
+            except Exception:
+                pass
             found.append(
                 {
                     "session": session,
+                    "failure": failure,
                     "started_at": started_ms,
                     "seconds": seconds,
                     "tracks": [t for t in TRACKS if os.path.exists(_track_path(session_dir, t))],

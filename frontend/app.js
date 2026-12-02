@@ -76,6 +76,10 @@ const cfgShowMenuBarIcon = document.getElementById("cfgShowMenuBarIcon");
 const cfgDetectMeetings = document.getElementById("cfgDetectMeetings");
 const cfgCheckUpdates = document.getElementById("cfgCheckUpdates");
 const cfgIgnoredApps = document.getElementById("cfgIgnoredApps");
+const historyEl = document.getElementById("history");
+const historyListEl = document.getElementById("historyList");
+const rowMenuEl = document.getElementById("rowMenu");
+const rowMenuDeleteBtn = document.getElementById("rowMenuDelete");
 const cfgAppearanceOptions = [...document.querySelectorAll('input[name="cfgAppearance"]')];
 const getAppearance = () => (cfgAppearanceOptions.find((el) => el.checked) || { value: "system" }).value;
 const setAppearance = (value) => {
@@ -115,6 +119,7 @@ let recordingStart = null;
 let transcriptRecordingStart = null;
 
 let lastResult = null; // { summary, notes, text, segments }
+let currentMeetingId = null; // id of the saved copy of lastResult (see saveMeeting)
 let lastFailedAudioArgs = null; // args to re-run handleAudioBlob with, for Retry
 
 function setStatus(message, isError = false, showSpinner = false) {
@@ -207,46 +212,6 @@ async function maybeShowAudioTip() {
     if (!seenBefore) saveConfigFlags({ SYSTEM_AUDIO_TIP_SEEN: "true" });
   } catch (err) {
     // The tip is a courtesy; never let it get in the way of recording.
-  }
-}
-
-// Runs at launch: anything still in the backend's in-progress folder is a
-// recording that was cut off (quit, crash, force quit) before Stop. Offers
-// the newest one; Delete only discards it after the user says so.
-async function checkUnfinishedRecordings() {
-  try {
-    const res = await fetch("/api/recording/unfinished");
-    const { recordings } = await res.json();
-    if (!recordings || !recordings.length) return;
-    const latest = recordings[recordings.length - 1];
-    const when = new Date(latest.started_at).toLocaleString([], {
-      month: "numeric",
-      day: "numeric",
-      hour: "numeric",
-      minute: "2-digit",
-    });
-    const minutes = Math.max(1, Math.round(latest.seconds / 60));
-    const more = recordings.length > 1 ? ` (${recordings.length - 1} older ${recordings.length === 2 ? "one is" : "ones are"} also saved.)` : "";
-    showFlag({
-      title: "Recover an unfinished recording?",
-      bodyHtml: `A recording from ${when}, about ${minutes} min, was cut off before you pressed Stop. It is saved on this Mac.${more}`,
-      actions: [
-        {
-          label: "Delete",
-          variant: "flat",
-          start: true,
-          title: "Permanently delete this saved recording",
-          onClick: () => {
-            discardRecordingSession(latest.session);
-            setTimeout(checkUnfinishedRecordings, 400);
-          },
-        },
-        { label: "Later" },
-        { label: "Recover", variant: "primary", onClick: () => recoverRecording(latest) },
-      ],
-    });
-  } catch (err) {
-    // Recovery is a courtesy at launch; never let it get in the way.
   }
 }
 
@@ -773,7 +738,251 @@ function showIdleControls(show) {
   uploadLabel.hidden = !show;
 }
 
+function showFiledStatus(url) {
+  fileStatus.textContent = "Filed to Notion.";
+  if (url) {
+    const link = document.createElement("a");
+    link.href = url;
+    link.textContent = "Open page";
+    link.target = "_blank";
+    fileStatus.appendChild(link);
+  }
+}
+
+// ---- Saved meetings -------------------------------------------------------
+// Every finished meeting is kept locally (text only, never audio), so it can
+// be reopened, filed later, or found again from the home screen.
+let saveQueue = Promise.resolve();
+
+function saveMeeting(extra = {}) {
+  if (!currentMeetingId || !lastResult) return;
+  const segments = lastResult.segments || [];
+  const body = {
+    id: currentMeetingId,
+    started_at: transcriptRecordingStart || Number(currentMeetingId),
+    title: lastResult.title || "",
+    summary: lastResult.summary || "",
+    notes: lastResult.notes || "",
+    text: lastResult.text || "",
+    segments,
+    duration_seconds: segments.length ? Math.round(segments[segments.length - 1].end || 0) : 0,
+    speakers: new Set(segments.map((s) => s.speaker).filter(Boolean)).size,
+    ...extra,
+  };
+  // Sent one at a time, in the order they were made, so an older snapshot
+  // can never land after (and overwrite) a newer one.
+  const payload = JSON.stringify(body);
+  saveQueue = saveQueue.then(() =>
+    fetch("/api/meetings", { method: "POST", headers: { "Content-Type": "application/json" }, body: payload }).catch(() => {})
+  );
+}
+
+async function openMeeting(id) {
+  try {
+    const res = await fetch(`/api/meetings/${id}`);
+    const m = await res.json();
+    if (!res.ok) throw new Error(m.error || "Could not open the meeting");
+    currentMeetingId = m.id;
+    transcriptRecordingStart = m.started_at;
+    lastResult = { title: m.title, summary: m.summary, notes: m.notes, text: m.text, segments: m.segments || [] };
+    speakerMergeHistory = [];
+    renderSpeakerEditBar();
+    closeSpeakerMenu();
+    hideCoverageBar();
+    emptyEl.hidden = true;
+    transcribeErrorEl.hidden = true;
+    resultsEl.hidden = false;
+    showIdleControls(false);
+    newRecordingBtn.hidden = false;
+    meetingTitleEl.textContent = m.title || "";
+    meetingTitleEl.hidden = !m.title;
+    summaryContent.textContent = m.summary || "";
+    notesContent.textContent = m.notes || "";
+    redrawTranscript();
+    downloadBtn.disabled = false;
+    fileStatus.textContent = "";
+    if (m.notion && m.notion.url) showFiledStatus(m.notion.url);
+    else if (m.markdown_path) fileStatus.textContent = `Saved to ${m.markdown_path}`;
+    setStatus(m.summary ? "" : "This meeting has a transcript but no notes yet. Use Regenerate notes.");
+    switchTab(m.summary ? "summary" : "transcript");
+    if (notionConfigured) loadNotionPages();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+const HISTORY_ICONS = {
+  ok: '<path d="M20 6 9 17l-5-5"/>',
+  doc: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
+  alert: '<circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5v.01"/>',
+  restore: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
+  save: '<path d="M12 3v12m0 0-4-4m4 4 4-4"/><path d="M5 21h14"/>',
+};
+let rowMenuTarget = null;
+
+function dayLabel(ms) {
+  const d = new Date(ms);
+  const startOfDay = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((startOfDay(new Date()) - startOfDay(d)) / 86400000);
+  if (days === 0) return "Today";
+  if (days === 1) return "Yesterday";
+  return d.toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
+}
+
+function minutesLabel(seconds) {
+  const m = Math.round((seconds || 0) / 60);
+  return m < 1 ? "under 1 min" : `${m} min`;
+}
+
+function historyRow(item) {
+  const row = document.createElement("div");
+  row.className = "history-row";
+  row.tabIndex = 0;
+  const time = new Date(item.started_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const when = new Date(item.started_at).toLocaleString([], { month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" });
+  let tone = "";
+  let icon = "doc";
+  let title;
+  let meta;
+  let action = null;
+  let open;
+
+  if (item.kind === "recording") {
+    tone = "bad";
+    icon = item.failure ? "alert" : "restore";
+    title = `Recording from ${when}`;
+    meta = item.failure
+      ? `<span class="bad">Transcription failed</span> · ${escapeHtml(item.failure)} · ${minutesLabel(item.seconds)}`
+      : `<span class="bad">Cut off before Stop</span> · about ${minutesLabel(item.seconds)} · saved on this Mac`;
+    action = { label: item.failure ? "Retry" : "Recover", primary: true };
+    open = () => recoverRecording(item);
+  } else {
+    title = item.title || `Meeting from ${when}`;
+    const bits = [time];
+    if (item.duration_seconds) bits.push(minutesLabel(item.duration_seconds));
+    if (item.speakers) bits.push(`${item.speakers} ${item.speakers === 1 ? "speaker" : "speakers"}`);
+    meta = escapeHtml(bits.join(" · "));
+    open = () => openMeeting(item.id);
+    if (item.notion && item.notion.url) {
+      tone = "ok";
+      icon = "ok";
+      action = { label: "Open in Notion ↗", href: item.notion.url };
+    } else if (item.markdown_path) {
+      icon = "save";
+      action = {
+        label: "Show in Finder",
+        run: async () => {
+          const res = await fetch(`/api/meetings/${item.id}/reveal`, { method: "POST" });
+          if (!res.ok) showToast((await res.json()).error || "Could not show the file", true);
+        },
+      };
+    } else {
+      tone = "warn";
+      action = { label: "Review", primary: true };
+    }
+  }
+
+  row.innerHTML = `
+    <div class="history-icon ${tone}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${HISTORY_ICONS[icon]}</svg></div>
+    <div class="history-main"><div class="history-name"></div><div class="history-meta">${meta}</div></div>
+    <div class="history-side"></div>`;
+  row.querySelector(".history-name").textContent = title;
+  const side = row.querySelector(".history-side");
+
+  if (action) {
+    const el = document.createElement(action.href ? "a" : "button");
+    el.className = `btn history-action${action.primary ? " btn-primary" : ""}`;
+    el.textContent = action.label;
+    if (action.href) {
+      el.href = action.href;
+      el.target = "_blank";
+    } else {
+      el.type = "button";
+    }
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (action.run) action.run();
+      else if (!action.href) open();
+    });
+    side.appendChild(el);
+  }
+  const more = document.createElement("button");
+  more.type = "button";
+  more.className = "history-more";
+  more.setAttribute("aria-label", "More");
+  more.textContent = "⋯";
+  more.addEventListener("click", (e) => {
+    e.stopPropagation();
+    rowMenuTarget = item;
+    const r = more.getBoundingClientRect();
+    rowMenuEl.style.top = `${r.bottom + 4}px`;
+    rowMenuEl.style.left = `${Math.max(8, r.right - 140)}px`;
+    rowMenuEl.hidden = false;
+  });
+  side.appendChild(more);
+
+  row.addEventListener("click", open);
+  row.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.target === row) open();
+  });
+  return row;
+}
+
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+async function refreshHistory() {
+  try {
+    const [meetingsRes, unfinishedRes] = await Promise.all([fetch("/api/meetings"), fetch("/api/recording/unfinished")]);
+    const { meetings = [] } = await meetingsRes.json();
+    let { recordings = [] } = await unfinishedRes.json();
+    // The recording in progress right now is not "unfinished".
+    if (recording && recordingSessionId) recordings = recordings.filter((r) => r.session !== recordingSessionId);
+    const items = [
+      ...meetings.map((m) => ({ ...m, kind: "meeting" })),
+      ...recordings.map((r) => ({ ...r, kind: "recording" })),
+    ].sort((a, b) => b.started_at - a.started_at);
+
+    historyListEl.replaceChildren();
+    historyEl.hidden = items.length === 0;
+    emptyEl.classList.toggle("has-history", items.length > 0);
+    let lastDay = null;
+    let group = null;
+    items.forEach((item) => {
+      const day = dayLabel(item.started_at);
+      if (day !== lastDay) {
+        lastDay = day;
+        const label = document.createElement("div");
+        label.className = "history-day";
+        label.textContent = day;
+        group = document.createElement("div");
+        group.className = "history-rows";
+        historyListEl.append(label, group);
+      }
+      group.appendChild(historyRow(item));
+    });
+  } catch (err) {
+    // The list is a convenience; the home screen still works without it.
+  }
+}
+
+document.addEventListener("click", () => {
+  rowMenuEl.hidden = true;
+});
+rowMenuDeleteBtn.addEventListener("click", async () => {
+  const item = rowMenuTarget;
+  rowMenuEl.hidden = true;
+  if (!item) return;
+  const what = item.kind === "recording" ? "this saved recording" : "this meeting";
+  if (!confirm(`Delete ${what}? This can't be undone.`)) return;
+  if (item.kind === "recording") discardRecordingSession(item.session);
+  else await fetch(`/api/meetings/${item.id}`, { method: "DELETE" });
+  setTimeout(refreshHistory, 150);
+});
+
 function resetToNewRecording() {
+  refreshHistory();
   lastResult = null;
   speakerMergeHistory = [];
   renderSpeakerEditBar();
@@ -802,6 +1011,11 @@ newRecordingBtn.addEventListener("click", resetToNewRecording);
 
 async function handleAudioBlob(blob, filename, micBlob, systemBlob, startedAt = null, sessionId = null) {
   transcriptRecordingStart = startedAt;
+  // A new meeting must not inherit the previous one's title, notes or
+  // speaker edits (a recording started from the notification can begin
+  // while the last meeting's results are still on screen).
+  lastResult = null;
+  speakerMergeHistory = [];
   emptyEl.hidden = true;
   transcribeErrorEl.hidden = true;
   stopRecordingAnimation();
@@ -835,6 +1049,8 @@ async function handleAudioBlob(blob, filename, micBlob, systemBlob, startedAt = 
     renderTranscript(data);
     // The transcript exists now, so the on-disk safety copy has done its job.
     discardRecordingSession(sessionId);
+    currentMeetingId = String(startedAt || Date.now());
+    saveMeeting();
     setStatus("Transcript ready. Generating summary...", false, true);
     await generateSummary(data.text);
   } catch (err) {
@@ -853,6 +1069,15 @@ async function handleAudioBlob(blob, filename, micBlob, systemBlob, startedAt = 
     transcriptContent.innerHTML = "";
     setStatus("");
     lastFailedAudioArgs = { blob, filename, micBlob, systemBlob, startedAt, sessionId };
+    // The audio stays on disk until a transcript exists; this note lets the
+    // meetings list show it as failed (with the reason) rather than cut off.
+    if (sessionId) {
+      fetch("/api/recording/failed", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session: sessionId, reason: err.message }),
+      }).catch(() => {});
+    }
     resultsEl.hidden = true;
     transcribeErrorTextEl.textContent = err.message;
     transcribeErrorEl.hidden = false;
@@ -1003,6 +1228,7 @@ function renderSpeakerEditBar() {
 
 function afterSpeakerEdit() {
   lastResult.text = formatTranscriptText(lastResult.segments);
+  saveMeeting();
   const scrollTop = transcriptContent.scrollTop;
   redrawTranscript();
   transcriptContent.scrollTop = scrollTop;
@@ -1107,6 +1333,7 @@ coverageAddBtn.addEventListener("click", async () => {
     const count = coverageTopics.length;
     lastResult.notes = `${lastResult.notes}\n\n${data.addendum}`;
     notesContent.textContent = lastResult.notes;
+    saveMeeting();
     hideCoverageBar();
     setStatus("");
     switchTab("notes");
@@ -1141,6 +1368,7 @@ async function generateSummary(transcriptText, { regenerating = false } = {}) {
     lastResult.title = data.title;
     lastResult.summary = data.summary;
     lastResult.notes = data.notes;
+    saveMeeting();
     showCoverageBar(data.missing_topics || []);
     summaryContent.textContent = data.summary;
     notesContent.textContent = data.notes;
@@ -1242,14 +1470,8 @@ fileBtn.addEventListener("click", async () => {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Filing failed");
-    fileStatus.textContent = "Filed to Notion.";
-    if (data.url) {
-      const link = document.createElement("a");
-      link.href = data.url;
-      link.textContent = "Open page";
-      link.target = "_blank";
-      fileStatus.appendChild(link);
-    }
+    showFiledStatus(data.url);
+    if (data.url) saveMeeting({ notion: { url: data.url, destination: selectedOption ? selectedOption.textContent : "" } });
   } catch (err) {
     fileStatus.textContent = `Error: ${err.message}`;
     setFileBtnDisabled(false);
@@ -1437,7 +1659,7 @@ cfgSummaryDetail.addEventListener("input", () => {
     if (!data.ANTHROPIC_API_KEY) {
       openSettings({ isFirstRun: true });
     }
-    await checkUnfinishedRecordings();
+    refreshHistory();
     checkForUpdate(data);
   } catch (err) {
     // Non-fatal — settings just won't auto-open.
@@ -1479,6 +1701,7 @@ downloadBtn.addEventListener("click", async () => {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Save failed");
     fileStatus.textContent = data.cancelled ? "" : `Saved to ${data.path}`;
+    if (!data.cancelled && data.path) saveMeeting({ markdown_path: data.path });
   } catch (err) {
     fileStatus.textContent = `Error: ${err.message}`;
   } finally {

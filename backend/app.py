@@ -11,6 +11,7 @@ from backend.paths import ENV_PATH, RECORDINGS_DIR
 load_dotenv(ENV_PATH)
 
 from backend import audio_switch, config as app_config, markdown_export, notion_client, updates, usage_tracker
+from backend.meetings import bp as meetings_bp
 from backend.recovery import bp as recovery_bp
 from backend.diarize import diarize_segments, diarize_with_source_separation, format_transcript_with_speakers
 from backend.summarize import add_missing_topics, summarize_transcript
@@ -36,6 +37,7 @@ ASSETS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file
 app = Flask(__name__, static_folder=FRONTEND_DIR, static_url_path="")
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 app.register_blueprint(recovery_bp)
+app.register_blueprint(meetings_bp)
 
 
 @app.route("/")
