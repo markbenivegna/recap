@@ -209,6 +209,63 @@ async function maybeShowAudioTip() {
   }
 }
 
+// Runs at launch: anything still in the backend's in-progress folder is a
+// recording that was cut off (quit, crash, force quit) before Stop. Offers
+// the newest one; Delete only discards it after the user says so.
+async function checkUnfinishedRecordings() {
+  try {
+    const res = await fetch("/api/recording/unfinished");
+    const { recordings } = await res.json();
+    if (!recordings || !recordings.length) return;
+    const latest = recordings[recordings.length - 1];
+    const when = new Date(latest.started_at).toLocaleString([], {
+      month: "numeric",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+    const minutes = Math.max(1, Math.round(latest.seconds / 60));
+    const more = recordings.length > 1 ? ` (${recordings.length - 1} older ${recordings.length === 2 ? "one is" : "ones are"} also saved.)` : "";
+    showFlag({
+      title: "Recover an unfinished recording?",
+      bodyHtml: `A recording from ${when}, about ${minutes} min, was cut off before you pressed Stop. It is saved on this Mac.${more}`,
+      actions: [
+        {
+          label: "Delete",
+          variant: "flat",
+          start: true,
+          title: "Permanently delete this saved recording",
+          onClick: () => {
+            discardRecordingSession(latest.session);
+            setTimeout(checkUnfinishedRecordings, 400);
+          },
+        },
+        { label: "Later" },
+        { label: "Recover", variant: "primary", onClick: () => recoverRecording(latest) },
+      ],
+    });
+  } catch (err) {
+    // Recovery is a courtesy at launch; never let it get in the way.
+  }
+}
+
+async function recoverRecording(info) {
+  try {
+    const get = async (track) => {
+      if (!info.tracks.includes(track)) return null;
+      const res = await fetch(`/api/recording/file?session=${info.session}&track=${track}`);
+      if (!res.ok) throw new Error("Could not read the saved recording");
+      return res.blob();
+    };
+    const [main, mic, system] = await Promise.all([get("main"), get("mic"), get("system")]);
+    // Same path a normal recording takes after Stop, so speaker detection,
+    // summary and filing all work the same.
+    handleAudioBlob(main, "recording.webm", mic && system ? mic : null, mic && system ? system : null, info.started_at, info.session);
+  } catch (err) {
+    showToast(`Could not recover the recording: ${err.message}`, true);
+  }
+}
+
 // Runs once at launch. Only ever a notice with a download link, not an
 // installer. Skipping a version stays quiet until an even newer one ships.
 async function checkForUpdate(cfg) {
@@ -496,6 +553,32 @@ function resetMicMute() {
   recordingDotEl.classList.remove("muted");
 }
 
+// While recording, each few seconds of audio is also written to disk by the
+// backend, so quitting or crashing mid-meeting no longer loses it (see
+// backend/recovery.py). Best effort: a failed upload never interrupts the
+// recording itself. Chunks are sent one at a time per track so they land in
+// order.
+const RECORDING_CHUNK_MS = 5000;
+let recordingSessionId = null;
+const chunkQueues = {};
+
+function saveChunk(track, data) {
+  if (!recordingSessionId) return;
+  const url = `/api/recording/chunk?session=${recordingSessionId}&track=${track}`;
+  chunkQueues[track] = (chunkQueues[track] || Promise.resolve()).then(() =>
+    fetch(url, { method: "POST", body: data }).catch(() => {})
+  );
+}
+
+function discardRecordingSession(session) {
+  if (!session) return;
+  fetch("/api/recording/discard", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session }),
+  }).catch(() => {});
+}
+
 async function startRecording() {
   try {
     // Switch system audio output to the recording device (e.g. a
@@ -553,10 +636,16 @@ async function startRecording() {
     micChunks = [];
     systemChunks = [];
     const stopPromises = [];
+    recordingSessionId = String(Date.now());
+    const sessionId = recordingSessionId;
+    Object.keys(chunkQueues).forEach((k) => delete chunkQueues[k]);
 
     mediaRecorder = new MediaRecorder(mixedStream);
     mediaRecorder.ondataavailable = (e) => {
-      if (e.data.size > 0) recordedChunks.push(e.data);
+      if (e.data.size > 0) {
+        recordedChunks.push(e.data);
+        saveChunk("main", e.data);
+      }
     };
     stopPromises.push(new Promise((resolve) => (mediaRecorder.onstop = resolve)));
 
@@ -571,13 +660,19 @@ async function startRecording() {
     if (usingSystemAudio) {
       micRecorder = new MediaRecorder(micStream);
       micRecorder.ondataavailable = (e) => {
-        if (e.data.size > 0) micChunks.push(e.data);
+        if (e.data.size > 0) {
+          micChunks.push(e.data);
+          saveChunk("mic", e.data);
+        }
       };
       stopPromises.push(new Promise((resolve) => (micRecorder.onstop = resolve)));
 
       systemRecorder = new MediaRecorder(systemStream);
       systemRecorder.ondataavailable = (e) => {
-        if (e.data.size > 0) systemChunks.push(e.data);
+        if (e.data.size > 0) {
+          systemChunks.push(e.data);
+          saveChunk("system", e.data);
+        }
       };
       stopPromises.push(new Promise((resolve) => (systemRecorder.onstop = resolve)));
     }
@@ -593,12 +688,12 @@ async function startRecording() {
       const blob = new Blob(recordedChunks, { type: "audio/webm" });
       const micBlob = micChunks.length ? new Blob(micChunks, { type: "audio/webm" }) : null;
       const systemBlob = systemChunks.length ? new Blob(systemChunks, { type: "audio/webm" }) : null;
-      handleAudioBlob(blob, "recording.webm", micBlob, systemBlob, recordingStart);
+      handleAudioBlob(blob, "recording.webm", micBlob, systemBlob, recordingStart, sessionId);
     });
 
-    mediaRecorder.start();
-    if (micRecorder) micRecorder.start();
-    if (systemRecorder) systemRecorder.start();
+    mediaRecorder.start(RECORDING_CHUNK_MS);
+    if (micRecorder) micRecorder.start(RECORDING_CHUNK_MS);
+    if (systemRecorder) systemRecorder.start(RECORDING_CHUNK_MS);
     recording = true;
     emptyEl.hidden = true;
     // Belt-and-suspenders reset: a prior recording that errored out (e.g.
@@ -704,7 +799,7 @@ function resetToNewRecording() {
 
 newRecordingBtn.addEventListener("click", resetToNewRecording);
 
-async function handleAudioBlob(blob, filename, micBlob, systemBlob, startedAt = null) {
+async function handleAudioBlob(blob, filename, micBlob, systemBlob, startedAt = null, sessionId = null) {
   transcriptRecordingStart = startedAt;
   emptyEl.hidden = true;
   transcribeErrorEl.hidden = true;
@@ -737,6 +832,8 @@ async function handleAudioBlob(blob, filename, micBlob, systemBlob, startedAt = 
 
     clearTimeout(skeletonTimer);
     renderTranscript(data);
+    // The transcript exists now, so the on-disk safety copy has done its job.
+    discardRecordingSession(sessionId);
     setStatus("Transcript ready. Generating summary...", false, true);
     await generateSummary(data.text);
   } catch (err) {
@@ -754,7 +851,7 @@ async function handleAudioBlob(blob, filename, micBlob, systemBlob, startedAt = 
     notesContent.innerHTML = "";
     transcriptContent.innerHTML = "";
     setStatus("");
-    lastFailedAudioArgs = { blob, filename, micBlob, systemBlob, startedAt };
+    lastFailedAudioArgs = { blob, filename, micBlob, systemBlob, startedAt, sessionId };
     resultsEl.hidden = true;
     transcribeErrorTextEl.textContent = err.message;
     transcribeErrorEl.hidden = false;
@@ -763,8 +860,8 @@ async function handleAudioBlob(blob, filename, micBlob, systemBlob, startedAt = 
 
 retryTranscribeBtn.addEventListener("click", () => {
   if (!lastFailedAudioArgs) return;
-  const { blob, filename, micBlob, systemBlob, startedAt } = lastFailedAudioArgs;
-  handleAudioBlob(blob, filename, micBlob, systemBlob, startedAt);
+  const { blob, filename, micBlob, systemBlob, startedAt, sessionId } = lastFailedAudioArgs;
+  handleAudioBlob(blob, filename, micBlob, systemBlob, startedAt, sessionId);
 });
 
 transcribeErrorStartOverBtn.addEventListener("click", resetToNewRecording);
@@ -1336,6 +1433,7 @@ cfgSummaryDetail.addEventListener("input", () => {
     if (!data.ANTHROPIC_API_KEY) {
       openSettings({ isFirstRun: true });
     }
+    await checkUnfinishedRecordings();
     checkForUpdate(data);
   } catch (err) {
     // Non-fatal — settings just won't auto-open.
