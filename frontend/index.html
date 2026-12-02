@@ -100,6 +100,11 @@
                 </div>
                 <input type="checkbox" id="cfgDetectMeetings" class="toggle-switch" />
               </label>
+              <label class="field">
+                <span>Ignore these apps</span>
+                <small>Comma-separated app names that should never trigger a meeting alert. The alert names the app that triggered it, so you can copy the name from there. Apps also have to use your mic for about 20 seconds to count.</small>
+                <input type="text" id="cfgIgnoredApps" placeholder="e.g. Claude, Discord" />
+              </label>
               <label class="field field-toggle">
                 <div class="field-toggle-text">
                   <span>Check for updates</span>

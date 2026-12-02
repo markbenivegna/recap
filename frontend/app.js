@@ -75,6 +75,7 @@ const cfgDiarizationThresholdValue = document.getElementById("cfgDiarizationThre
 const cfgShowMenuBarIcon = document.getElementById("cfgShowMenuBarIcon");
 const cfgDetectMeetings = document.getElementById("cfgDetectMeetings");
 const cfgCheckUpdates = document.getElementById("cfgCheckUpdates");
+const cfgIgnoredApps = document.getElementById("cfgIgnoredApps");
 const cfgAppearanceOptions = [...document.querySelectorAll('input[name="cfgAppearance"]')];
 const getAppearance = () => (cfgAppearanceOptions.find((el) => el.checked) || { value: "system" }).value;
 const setAppearance = (value) => {
@@ -1339,6 +1340,7 @@ async function openSettings({ isFirstRun = false } = {}) {
     cfgShowMenuBarIcon.checked = data.SHOW_MENU_BAR_ICON !== "false";
     cfgDetectMeetings.checked = data.DETECT_MEETINGS !== "false";
     cfgCheckUpdates.checked = data.CHECK_FOR_UPDATES !== "false";
+    cfgIgnoredApps.value = data.DETECT_IGNORED_APPS || "";
     setAppearance(["light", "dark"].includes(data.APPEARANCE) ? data.APPEARANCE : "system");
     settingsLoaded = true;
     loadUsageDisplay();
@@ -1379,6 +1381,7 @@ async function saveSettings() {
         SHOW_MENU_BAR_ICON: String(cfgShowMenuBarIcon.checked),
         DETECT_MEETINGS: String(cfgDetectMeetings.checked),
         CHECK_FOR_UPDATES: String(cfgCheckUpdates.checked),
+        DETECT_IGNORED_APPS: cfgIgnoredApps.value.trim(),
         APPEARANCE: getAppearance() === "system" ? "" : getAppearance(),
       }),
     });
@@ -1405,6 +1408,7 @@ async function saveSettings() {
   cfgShowMenuBarIcon,
   cfgDetectMeetings,
   cfgCheckUpdates,
+  cfgIgnoredApps,
   ...cfgAppearanceOptions,
 ].forEach((el) => {
   el.addEventListener("change", saveSettings);

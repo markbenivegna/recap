@@ -1,5 +1,6 @@
 import struct
 import threading
+import time
 
 import objc
 import CoreAudio as CA
@@ -18,9 +19,26 @@ from backend.config import read_config
 # machine — negligible at a 2s interval.
 POLL_INTERVAL_SECONDS = 2
 
+# A real meeting keeps the mic open for a long time. Dictation, a Siri
+# command or a quick voice message holds it for a few seconds, so an app has
+# to keep using the mic this long before it counts as a meeting.
+SUSTAINED_SECONDS = 20
+# Muting and unmuting inside a meeting app can close and reopen its mic
+# stream, so a short gap doesn't end the "session".
+GAP_GRACE_SECONDS = 15
+# After alerting about an app, stay quiet about it for a while, even if it
+# stops and starts again.
+COOLDOWN_SECONDS = 600
+# Apple's own processes (Siri, dictation, accessibility, audio daemons) use
+# the mic constantly without being meetings. These are the Apple ones that
+# can be.
+APPLE_MEETING_APPS = {"com.apple.FaceTime", "com.apple.Safari"}
+# Helper processes report ids like "com.google.Chrome.helper"; the alert and
+# the ignore list should talk about the app, not its helper.
+_HELPER_SUFFIX = ("helper", "renderer", "gpu", "modulehost", "notificationcenter", "plugin")
+
 _poll_timer = None
 _own_bundle_id = None
-_previously_running = set()
 _window = None
 
 
@@ -128,37 +146,109 @@ def _on_start_recording_clicked():
 notifications.register_action("meeting_detected", _on_start_recording_clicked)
 
 
-def _notify_meeting_detected():
+def _notify_meeting_detected(app_name):
     notifications.deliver(
         "meeting_detected",
         "Meeting detected",
-        "Another app just started using your microphone. Start recording in Recap?",
+        f"{app_name} has been using your microphone. Start recording in Recap?",
         action_title="Start Recording",
     )
 
 
+def base_app_id(bundle_id):
+    """com.hnc.Discord.helper.Renderer -> com.hnc.Discord"""
+    parts = bundle_id.split(".")
+    while len(parts) > 3 and parts[-1].lower() in _HELPER_SUFFIX:
+        parts.pop()
+    return ".".join(parts)
+
+
+def is_system_noise(app_id):
+    return app_id.startswith("com.apple.") and app_id not in APPLE_MEETING_APPS
+
+
+def friendly_name(app_id):
+    """The name people know the app by (e.g. "Discord"), falling back to the
+    last part of its id."""
+    try:
+        from AppKit import NSRunningApplication
+
+        apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_(app_id)
+        if apps and apps[0].localizedName():
+            return str(apps[0].localizedName())
+    except Exception:
+        pass
+    return app_id.split(".")[-1]
+
+
+def _is_ignored(app_id, name, ignored_list):
+    needle_pool = (app_id.lower(), (name or "").lower())
+    return any(item and any(item in hay for hay in needle_pool) for item in ignored_list)
+
+
+class MeetingTracker:
+    """Decides, from a stream of "which apps are using the mic right now"
+    snapshots, which apps just turned out to be in a meeting. Kept free of
+    any CoreAudio or UI calls so the timing rules can be tested on their own."""
+
+    def __init__(self):
+        self.active_since = {}
+        self.last_seen = {}
+        self.alerted_at = {}
+
+    def update(self, now, running, recording_in_recap=False, ignored=()):
+        """`running`: {app_id: name} using the mic now. Returns [(app_id, name)]
+        to alert about."""
+        for app_id in list(self.active_since):
+            if app_id not in running and now - self.last_seen.get(app_id, 0) > GAP_GRACE_SECONDS:
+                del self.active_since[app_id]
+        to_alert = []
+        for app_id, name in running.items():
+            self.last_seen[app_id] = now
+            self.active_since.setdefault(app_id, now)
+            if recording_in_recap or _is_ignored(app_id, name, ignored):
+                continue
+            if now - self.active_since[app_id] < SUSTAINED_SECONDS:
+                continue
+            if now - self.alerted_at.get(app_id, -COOLDOWN_SECONDS) < COOLDOWN_SECONDS:
+                continue
+            self.alerted_at[app_id] = now
+            to_alert.append((app_id, name))
+        return to_alert
+
+
+_tracker = MeetingTracker()
+
+
 def _check_once():
-    global _previously_running
     own = _own_bundle_identifier()
-    currently_running = set()
+    running = {}
+    recording_in_recap = False
     for pid in _process_ids():
         if not _is_running_input(pid):
             continue
         bundle_id = _bundle_id_for(pid)
+        if not bundle_id:
+            continue
         # Recap's own recording shows up here too (WKWebView's getUserMedia
         # capture is attributed to the host app's own process, same as how
-        # mic permission itself is tied to Recap's bundle identity) —
-        # excluding our own bundle id is what keeps this from notifying
-        # about a recording Recap itself just started.
-        if not bundle_id or bundle_id == own:
+        # mic permission itself is tied to Recap's bundle identity). While
+        # Recap is already recording there is nothing to offer, so anything
+        # else using the mic is not worth an alert either.
+        if bundle_id == own:
+            recording_in_recap = True
             continue
-        currently_running.add(bundle_id)
+        app_id = base_app_id(bundle_id)
+        if app_id == base_app_id(own) or is_system_noise(app_id):
+            continue
+        running.setdefault(app_id, None)
 
-    newly_started = currently_running - _previously_running
-    _previously_running = currently_running
+    for app_id in running:
+        running[app_id] = friendly_name(app_id)
+    ignored = [x.strip().lower() for x in read_config().get("DETECT_IGNORED_APPS", "").split(",") if x.strip()]
 
-    if newly_started:
-        _notify_meeting_detected()
+    for _app_id, name in _tracker.update(time.monotonic(), running, recording_in_recap, ignored):
+        _notify_meeting_detected(name)
 
 
 def _poll():
